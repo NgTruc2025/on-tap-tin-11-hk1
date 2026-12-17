@@ -280,22 +280,69 @@ function submitQuiz(){
   $("#resultBox").scrollIntoView({behavior:"smooth",block:"start"});
   sendResult();
 }
-async function sendResult(){
-  const el=$("#sendStatus"); if(!el||!state.sendPayload)return;
-  const info=stuInfo(), p=state.sendPayload;
+function buildBody(info,p,lessonTitle){
   const body=new URLSearchParams();
   body.append(ENTRY.name,info.name); body.append(ENTRY.cls,info.cls);
-  body.append(ENTRY.lesson,`Bài ${current.lesson}. ${current.title}`);
+  body.append(ENTRY.lesson,lessonTitle);
   body.append(ENTRY.score,String(p.score.toFixed(1)));
   body.append(ENTRY.mcq,String(p.mcqRight)); body.append(ENTRY.tf,String(p.tfRight));
   body.append(ENTRY.secs,String(p.secs)); body.append(ENTRY.wrong,p.wrong);
-  body.append(ENTRY.at,new Date().toLocaleString("vi-VN"));
+  body.append(ENTRY.at,p.at||new Date().toLocaleString("vi-VN"));
+  return body;
+}
+function queueResult(item){
+  try{const q=JSON.parse(localStorage.getItem("ontap-tin11-queue")||"[]");q.push(item);
+  localStorage.setItem("ontap-tin11-queue",JSON.stringify(q.slice(-30)));}catch(e){}
+}
+async function postOnce(body){
+  await fetch(FORM_ACTION,{method:"POST",mode:"no-cors",keepalive:true,
+    headers:{"Content-Type":"application/x-www-form-urlencoded"},body:body.toString()});
+}
+function postViaForm(body){
+  return new Promise((resolve,reject)=>{
+    const iframe=document.createElement("iframe");
+    iframe.name="send-frame-"+Date.now(); iframe.style.display="none";
+    const form=document.createElement("form");
+    form.method="POST"; form.action=FORM_ACTION; form.target=iframe.name; form.style.display="none";
+    body.forEach((v,k)=>{const i=document.createElement("input");i.name=k;i.value=v;form.appendChild(i);});
+    let done=false;
+    iframe.onload=()=>{if(!done){done=true;setTimeout(()=>{iframe.remove();form.remove();},500);resolve();}};
+    document.body.appendChild(iframe); document.body.appendChild(form);
+    form.submit();
+    setTimeout(()=>{if(!done){done=true;iframe.remove();form.remove();reject(new Error("timeout"));}},12000);
+  });
+}
+async function postWithRetry(body){
+  let lastErr=null;
+  for(let i=0;i<3;i++){
+    try{await postOnce(body);return;}catch(e){lastErr=e;await new Promise(r=>setTimeout(r,1200*(i+1)));}
+  }
+  try{await postViaForm(body);return;}catch(e){lastErr=e;}
+  throw lastErr||new Error("send failed");
+}
+async function flushQueue(){
+  let q=[]; try{q=JSON.parse(localStorage.getItem("ontap-tin11-queue")||"[]");}catch(e){}
+  if(!q.length)return;
+  const remain=[];
+  for(const item of q){
+    try{await postWithRetry(buildBody(item.info,item.p,item.lessonTitle));}
+    catch(e){remain.push(item);}
+  }
+  try{localStorage.setItem("ontap-tin11-queue",JSON.stringify(remain));}catch(e){}
+}
+async function sendResult(){
+  const el=$("#sendStatus"); if(!el||!state.sendPayload)return;
+  const info=stuInfo(), p=state.sendPayload;
+  p.at=new Date().toLocaleString("vi-VN");
+  const lessonTitle=`Bài ${current.lesson}. ${current.title}`;
+  el.textContent="Đang gửi kết quả cho giáo viên…"; el.style.color="";
   try{
-    await fetch(FORM_ACTION,{method:"POST",mode:"no-cors",body});
+    await postWithRetry(buildBody(info,p,lessonTitle));
     el.textContent="Đã gửi kết quả cho giáo viên ✓";
     el.style.color="var(--ok)";
   }catch(e){
-    el.innerHTML='Chưa gửi được kết quả (mạng yếu). <button class="btn" type="button" onclick="sendResult()">Gửi lại</button>';
+    queueResult({info,p,lessonTitle});
+    el.innerHTML='Chưa gửi được kết quả (mạng yếu). Kết quả đã lưu trên máy, sẽ tự gửi lại khi mở lại trang. <button class="btn" type="button" onclick="sendResult()">Gửi lại ngay</button>';
     el.style.color="var(--bad)";
   }
 }
@@ -312,6 +359,8 @@ document.addEventListener("keydown",e=>{
   if(e.key==="Escape"&&!$("#quiz").classList.contains("hidden"))renderHome();
 });
 loadStu();
+flushQueue();
+window.addEventListener("online",flushQueue);
 $("#stuName").addEventListener("change",saveStu);
 $("#stuClass").addEventListener("change",saveStu);
 renderHome();
